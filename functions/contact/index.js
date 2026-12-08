@@ -1,6 +1,7 @@
 // HTTP Cloud Function that receives the "project-brief" contact form and
 // stores each submission in Firestore (collection: contact-submissions).
 const { Firestore } = require("@google-cloud/firestore");
+const { scoreSubmission } = require("./spam");
 
 const firestore = new Firestore();
 
@@ -45,7 +46,17 @@ exports.contact = async (req, res) => {
 
   const company = field(body.company, 300);
   const stage = field(body.stage, 50);
+  const spam = scoreSubmission({
+    name,
+    email,
+    agentGoal,
+    company,
+    formTs: field(body["form-ts"], 20),
+  });
   await firestore.collection("contact-submissions").add({
+    spam: spam.isSpam,
+    spamScore: spam.score,
+    spamReasons: spam.reasons,
     name,
     email,
     company,
@@ -58,27 +69,28 @@ exports.contact = async (req, res) => {
     userAgent: field(req.headers["user-agent"], 300),
   });
 
-  // Structured log entry; a Cloud Monitoring log-based alert emails
-  // info@multifunnels.com for each NEW_SUBMISSION event.
   console.log(JSON.stringify({
-    message: "NEW_SUBMISSION",
+    message: spam.isSpam ? "SPAM_SUBMISSION" : "NEW_SUBMISSION",
     name,
     email,
     company,
     stage,
+    spamScore: spam.score,
+    spamReasons: spam.reasons,
     goal: agentGoal.slice(0, 200),
   }));
 
-  // Email notification via Resend. Failures are logged but never fail
-  // the request — the submission is already safe in Firestore.
-  if (process.env.RESEND_API_KEY) {
+  // Email notification via Resend, skipped for spam. Failures are logged but
+  // never fail the request — the submission is already safe in Firestore.
+  // Spam gets the same 200 response so bots can't tell they were filtered.
+  if (process.env.RESEND_API_KEY && !spam.isSpam) {
     try {
       const esc = (s) => s.replace(/[&<>"]/g, (c) =>
         ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
       const row = (label, value) => value
         ? `<tr><td style="padding:4px 12px 4px 0;color:#667;white-space:nowrap">${label}</td><td style="padding:4px 0">${esc(value)}</td></tr>`
         : "";
-      const resp = await fetch("https://api.resend.com/emails", {
+      const send = (replyTo) => fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
@@ -87,7 +99,7 @@ exports.contact = async (req, res) => {
         body: JSON.stringify({
           from: process.env.NOTIFY_FROM || "MultiFunnels <notifications@multifunnels.com>",
           to: [process.env.NOTIFY_TO || "info@multifunnels.com"],
-          reply_to: email,
+          ...(replyTo ? { reply_to: replyTo } : {}),
           subject: `New project brief: ${name}${company ? " (" + company + ")" : ""}`,
           html:
             `<h2 style="font-family:sans-serif">New project brief</h2>` +
@@ -101,6 +113,10 @@ exports.contact = async (req, res) => {
             `<a href="https://console.cloud.google.com/firestore/databases/-default-/data/panel/contact-submissions?project=multifunnels-com">All submissions in Firestore</a></p>`,
         }),
       });
+      let resp = await send(email);
+      // Resend rejects addresses that pass our loose check but not its own;
+      // the notification matters more than the Reply-To header.
+      if (resp.status === 422) resp = await send(null);
       if (!resp.ok) {
         console.error("resend_error", resp.status, await resp.text());
       }

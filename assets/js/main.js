@@ -172,9 +172,10 @@
     });
   });
 
-  /* ── Contact form (Netlify Forms, AJAX submit) ───────────────────── */
+  /* ── Contact form (Cloud Function, AJAX submit) ──────────────────── */
   var form = document.querySelector("form[name='project-brief']");
   if (form) {
+    var formLoadedAt = Date.now();
     var started = false;
     form.addEventListener("input", function () {
       if (!started) {
@@ -189,6 +190,7 @@
       var data = new FormData(form);
       var body = new URLSearchParams();
       data.forEach(function (value, key) { body.append(key, value); });
+      body.append("form-ts", String(formLoadedAt));
       var submitButton = form.querySelector("button[type='submit']");
       if (submitButton) submitButton.disabled = true;
       fetch(CONTACT_ENDPOINT, {
